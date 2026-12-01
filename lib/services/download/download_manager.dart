@@ -1,16 +1,19 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart';
 import 'package:kazumi/modules/download/download_module.dart';
 import 'package:kazumi/request/clients/download_http_client.dart';
+import 'package:kazumi/request/core/network_error_mapper.dart';
 import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/utils/m3u8_parser.dart';
 import 'package:kazumi/utils/m3u8_ad_filter.dart';
 import 'package:kazumi/utils/format.dart' as fmt;
 import 'package:kazumi/utils/file_system.dart';
 import 'package:kazumi/services/logging/logger.dart';
-import 'package:kazumi/services/platform/secure_bookmark_service.dart';
+import 'package:kazumi/services/download/download_directory_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:path/path.dart' as path;
 
@@ -47,6 +50,54 @@ typedef ProgressCallback = void Function(
     String recordKey, int episodeNumber, DownloadEpisode episode, double speed);
 
 final _m3u8SegmentFileNamePattern = RegExp(r'^seg_\d+\.ts$');
+final _byteRangePattern =
+    RegExp(r'^bytes (\d+)-(\d+)/(\d+)$', caseSensitive: false);
+final _strongETagPattern = RegExp(r'^"[\x21\x23-\x7e\x80-\xff]*"$');
+
+/// Records the strong validator for the bytes written from offset zero.
+/// Hash the URL so expiring signed URLs are not stored alongside the video.
+class _DirectFileValidator {
+  final File file;
+  final String resource;
+
+  _DirectFileValidator(String tmpPath, String url)
+      : file = File('$tmpPath.etag'),
+        resource = sha256.convert(utf8.encode(url)).toString();
+
+  Future<String?> read() async {
+    final lines = await file.readAsLines(encoding: latin1);
+    if (lines.length == 2 &&
+        lines.first == resource &&
+        _strongETagPattern.hasMatch(lines.last)) {
+      return lines.last;
+    }
+    return null;
+  }
+
+  Future<void> save(String tag) async {
+    await file.writeAsString('$resource\n$tag', encoding: latin1, flush: true);
+  }
+
+  Future<void> clear() async {
+    if (await file.exists()) await file.delete();
+  }
+}
+
+({int end, int total}) _readPartialRange(Headers headers, int offset) {
+  final match = _byteRangePattern
+      .firstMatch(headers.value(HttpHeaders.contentRangeHeader) ?? '');
+  final start = int.tryParse(match?.group(1) ?? '');
+  final end = int.tryParse(match?.group(2) ?? '');
+  final total = int.tryParse(match?.group(3) ?? '');
+  if (start != offset ||
+      end == null ||
+      end < offset ||
+      total == null ||
+      end >= total) {
+    throw const HttpException('服务器返回的视频字节范围不一致，无法继续下载');
+  }
+  return (end: end, total: total);
+}
 
 Future<int> calculateM3u8VideoBytes(String episodeDir) async {
   final dir = Directory(episodeDir);
@@ -138,6 +189,7 @@ class DownloadManager implements IDownloadManager {
   }
 
   final DownloadHttpClient _http = DownloadHttpClient.instance;
+  final DownloadDirectoryService _directoryService = DownloadDirectoryService();
 
   final Map<String, DownloadTask> _activeTasks = {};
   final List<DownloadRequest> _queue = [];
@@ -215,22 +267,6 @@ class DownloadManager implements IDownloadManager {
   bool isDownloading(String recordKey, int episodeNumber) =>
       _activeTasks.containsKey(_taskKey(recordKey, episodeNumber));
 
-  Future<String> get _downloadBaseDir async {
-    if (supportsCustomDownloadDirectory) {
-      final customDir =
-          GStorage.getSetting(SettingsKeys.downloadDirectory).trim();
-      if (customDir.isNotEmpty) {
-        // On macOS this re-establishes sandbox access after a restart;
-        // elsewhere it returns the path unchanged.
-        final usable = await SecureBookmarkService.restore(customDir);
-        if (usable != null) return usable;
-        KazumiLogger().w(
-            'DownloadManager: custom download directory unavailable, falling back to default');
-      }
-    }
-    return getDefaultDownloadDirectory();
-  }
-
   String _getEpisodeDir(String downloadBase, int bangumiId, String pluginName,
       int episodeNumber) {
     return path.join(
@@ -248,8 +284,8 @@ class DownloadManager implements IDownloadManager {
     final storedDir = episode.downloadDirectory.trim();
     final episodeDir = storedDir.isNotEmpty
         ? storedDir
-        : _getEpisodeDir(
-            await _downloadBaseDir, bangumiId, pluginName, episodeNumber);
+        : _getEpisodeDir(await _directoryService.getDownloadDirectory(),
+            bangumiId, pluginName, episodeNumber);
     await ensureDirectoryWritable(episodeDir);
     episode.downloadDirectory = episodeDir;
     await _checkStorageSpace(episodeDir);
@@ -371,6 +407,8 @@ class DownloadManager implements IDownloadManager {
     final key = _taskKey(recordKey, episodeNumber);
     final task = _activeTasks[key];
     if (task != null) {
+      // The unwinding worker then leaves its episode paused, never active.
+      task.isPaused = true;
       task.cancelToken.cancel('cancelled');
       _activeTasks.remove(key);
       _queue.removeWhere(
@@ -420,7 +458,7 @@ class DownloadManager implements IDownloadManager {
 
       episode.status = DownloadStatus.downloading;
       episode.networkM3u8Url = m3u8Url;
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
 
       String m3u8Content;
       try {
@@ -470,14 +508,14 @@ class DownloadManager implements IDownloadManager {
       if (!resolvedPlaylist.isVod) {
         episode.status = DownloadStatus.failed;
         episode.errorMessage = '不支持下载直播流 (无有效分片)';
-        _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        _notifyProgress(task, episode);
         return;
       }
 
       if (resolvedPlaylist.segments.isEmpty) {
         episode.status = DownloadStatus.failed;
         episode.errorMessage = 'M3U8 中未找到可下载的分片';
-        _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        _notifyProgress(task, episode);
         return;
       }
 
@@ -504,7 +542,7 @@ class DownloadManager implements IDownloadManager {
 
       episode.totalSegments = segments.length;
       episode.downloadedSegments = 0;
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       final episodeDirObj = Directory(episodeDir);
       if (await episodeDirObj.exists()) {
         await for (final entity in episodeDirObj.list()) {
@@ -533,7 +571,7 @@ class DownloadManager implements IDownloadManager {
       episode.progressPercent = episode.totalSegments > 0
           ? episode.downloadedSegments / episode.totalSegments
           : 0.0;
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
 
       final pendingIndices = <int>[];
       for (int i = 0; i < segments.length; i++) {
@@ -573,7 +611,7 @@ class DownloadManager implements IDownloadManager {
             episode.progressPercent =
                 episode.downloadedSegments / episode.totalSegments;
             _speedTrackers[key]?.update(sessionBytes);
-            _notifyProgress(task.recordKey, task.episodeNumber, episode);
+            _notifyProgress(task, episode);
             completedCount++;
             semaphore.release();
             if (completedCount + failedCount == pendingIndices.length) {
@@ -599,14 +637,14 @@ class DownloadManager implements IDownloadManager {
         if (task.isPaused) {
           episode.status = DownloadStatus.paused;
         }
-        _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        _notifyProgress(task, episode);
         return;
       }
 
       if (failedCount > 0) {
         episode.status = DownloadStatus.failed;
         episode.errorMessage = '$failedCount 个分片下载失败';
-        _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        _notifyProgress(task, episode);
         return;
       }
 
@@ -628,7 +666,7 @@ class DownloadManager implements IDownloadManager {
       episode.completedAt = DateTime.now();
       episode.totalBytes =
           finalVideoBytes > 0 ? finalVideoBytes : existingBytes + sessionBytes;
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
 
       KazumiLogger().i(
         'DownloadManager: episode ${task.episodeNumber} completed. '
@@ -638,12 +676,12 @@ class DownloadManager implements IDownloadManager {
       episode.status = DownloadStatus.failed;
       episode.errorMessage =
           '存储空间不足 (可用: ${fmt.formatBytes(e.availableBytes)})';
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger().w('DownloadManager: insufficient storage space', error: e);
     } on FileSystemException catch (e) {
       episode.status = DownloadStatus.failed;
       episode.errorMessage = _getStorageErrorMessage(e);
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger().e('DownloadManager: file system error', error: e);
     } on NetworkException catch (e) {
       if (e.type == NetworkExceptionType.cancel) {
@@ -654,14 +692,14 @@ class DownloadManager implements IDownloadManager {
         episode.status = DownloadStatus.failed;
         episode.errorMessage = e.message;
       }
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
     } catch (e) {
       episode.status = DownloadStatus.failed;
       episode.errorMessage = e.toString();
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger().e('DownloadManager: episode download failed', error: e);
     } finally {
-      _onTaskComplete(key);
+      _onTaskComplete(task);
     }
   }
 
@@ -681,91 +719,176 @@ class DownloadManager implements IDownloadManager {
       final filePath = path.join(episodeDir, 'video.mp4');
       final tmpPath = '$filePath.tmp';
 
-      int existingBytes = 0;
       final tmpFile = File(tmpPath);
-      if (await tmpFile.exists()) {
-        existingBytes = await tmpFile.length();
+      var received = await tmpFile.exists() ? await tmpFile.length() : 0;
+      final validator = _DirectFileValidator(tmpPath, videoUrl);
+      String? strongETag;
+
+      Future<void> discardPrefix() async {
+        await tmpFile.delete();
+        received = 0;
+        episode.totalBytes = 0;
+        episode.progressPercent = 0;
+        strongETag = null;
+        await validator.clear();
+      }
+
+      if (received > 0 && await validator.file.exists()) {
+        strongETag = await validator.read();
+        if (strongETag == null) await discardPrefix();
       }
 
       episode.totalSegments = 1;
       episode.downloadedSegments = 0;
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
 
-      final requestHeaders = Map<String, String>.from(httpHeaders);
-      bool useRange = existingBytes > 0;
-      if (useRange) {
-        requestHeaders['Range'] = 'bytes=$existingBytes-';
-      }
-
-      Response<ResponseBody> response;
-      try {
-        response = await _http.getStream(
-          videoUrl,
-          headers: requestHeaders,
-          receiveTimeout: const Duration(minutes: 30),
-          cancelToken: task.cancelToken,
-        );
-      } on NetworkException catch (e) {
-        if (e.statusCode == 416 && useRange) {
-          KazumiLogger().w(
-            'DownloadManager: 416 Range Not Satisfiable, deleting tmp file and retrying',
-          );
-          await tmpFile.delete();
-          existingBytes = 0;
-          requestHeaders.remove('Range');
+      final requestHeaders = Map<String, String>.from(httpHeaders)
+        ..removeWhere((key, _) =>
+            key.toLowerCase() == HttpHeaders.rangeHeader ||
+            key.toLowerCase() == HttpHeaders.acceptEncodingHeader ||
+            key.toLowerCase() == HttpHeaders.ifRangeHeader)
+        ..[HttpHeaders.acceptEncodingHeader] = 'identity';
+      int? totalSize;
+      var sessionBytes = 0;
+      _speedTrackers[key] = _SpeedTracker();
+      while (!task.cancelToken.isCancelled) {
+        Response<ResponseBody> response;
+        try {
           response = await _http.getStream(
             videoUrl,
-            headers: requestHeaders,
+            headers: {
+              ...requestHeaders,
+              if (received > 0) HttpHeaders.rangeHeader: 'bytes=$received-',
+              if (received > 0) HttpHeaders.ifRangeHeader: ?strongETag,
+            },
             receiveTimeout: const Duration(minutes: 30),
             cancelToken: task.cancelToken,
           );
+        } on NetworkException catch (e) {
+          if (task.cancelToken.isCancelled) break;
+          if (e.statusCode != HttpStatus.requestedRangeNotSatisfiable ||
+              received == 0) {
+            rethrow;
+          }
+          final cause = e.rawError;
+          final headers = cause is DioException ? cause.response?.headers : null;
+          final range = headers?[HttpHeaders.contentRangeHeader]?.singleOrNull;
+          // Length alone cannot identify a previously downloaded resource.
+          if (totalSize == null &&
+              strongETag != null &&
+              headers?[HttpHeaders.etagHeader]?.singleOrNull == strongETag &&
+              range?.trim().toLowerCase() == 'bytes */$received') {
+            break;
+          }
+          await discardPrefix();
+          if (totalSize != null) rethrow;
+          continue;
+        }
+
+        if (task.cancelToken.isCancelled) break;
+        final encodings =
+            response.headers[HttpHeaders.contentEncodingHeader] ?? const <String>[];
+        final encoded = encodings
+            .expand((value) => value.split(','))
+            .map((value) => value.trim().toLowerCase())
+            .any((value) => value.isNotEmpty && value != 'identity');
+        // dart:io only decodes a single, literal gzip content coding.
+        if (encoded &&
+            (response.statusCode != HttpStatus.ok || encodings.singleOrNull != 'gzip')) {
+          throw const HttpException('服务器返回了不支持的视频内容编码');
+        }
+        final contentLength = int.tryParse(
+            response.headers.value(HttpHeaders.contentLengthHeader) ?? '');
+        final etag = response.headers[HttpHeaders.etagHeader]?.singleOrNull;
+        final responseTag = etag != null && _strongETagPattern.hasMatch(etag)
+            ? etag
+            : null;
+        final int? expectedEnd;
+        if (response.statusCode == HttpStatus.partialContent) {
+          final range = _readPartialRange(response.headers, received);
+          if ((totalSize != null && range.total != totalSize) ||
+              (strongETag != null && responseTag != strongETag)) {
+            // A retry must not combine the old prefix with a different file.
+            await discardPrefix();
+            throw const HttpException('无法确认续传内容与已有视频一致，请重新下载');
+          }
+          expectedEnd = range.end + 1;
+          totalSize = range.total;
+          if (contentLength != null && contentLength != expectedEnd - received) {
+            throw const HttpException('视频分段响应与声明的字节范围不符');
+          }
+        } else if (response.statusCode == HttpStatus.ok) {
+          // A server that ignores Range sends the entire representation.
+          if (contentLength == 0) throw const HttpException('视频响应为空');
+          received = 0;
+          totalSize = encoded ? null : contentLength;
+          expectedEnd = totalSize;
         } else {
-          rethrow;
+          throw HttpException('服务器返回了意外的下载状态码 ${response.statusCode}');
         }
-      }
 
-      final contentRange = response.headers.value('content-range');
-      final contentLength = int.tryParse(
-              response.headers.value(Headers.contentLengthHeader) ?? '') ??
-          0;
-      int totalSize;
-      if (contentRange != null) {
-        final totalMatch = RegExp(r'/(\d+)').firstMatch(contentRange);
-        totalSize = totalMatch != null ? int.parse(totalMatch.group(1)!) : 0;
-      } else {
-        totalSize = existingBytes + contentLength;
-      }
-
-      final raf = await tmpFile.open(
-          mode: existingBytes > 0 ? FileMode.append : FileMode.write);
-      int received = existingBytes;
-
-      _speedTrackers[key] = _SpeedTracker();
-
-      try {
-        await for (final chunk in response.data!.stream) {
-          if (task.isPaused || task.cancelToken.isCancelled) break;
-          await raf.writeFrom(chunk);
-          received += chunk.length;
-          episode.totalBytes = received;
-          episode.progressPercent = totalSize > 0 ? received / totalSize : 0;
-          // Update speed tracker
-          _speedTrackers[key]?.update(received);
-          _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        RandomAccessFile? raf;
+        try {
+          await for (final chunk in response.data!.stream) {
+            if (task.cancelToken.isCancelled) break;
+            if (chunk.isEmpty) continue;
+            if (expectedEnd != null && chunk.length > expectedEnd - received) {
+              throw const HttpException('视频响应超过声明的字节范围');
+            }
+            if (raf == null) {
+              // Keep the old prefix until a replacement actually delivers data.
+              raf = await tmpFile.open(
+                  mode: received == 0 ? FileMode.write : FileMode.append);
+              if (received == 0) {
+                episode.totalBytes = 0;
+                episode.progressPercent = 0;
+                await validator.clear();
+                // A later range cannot certify bytes already on disk.
+                strongETag = encoded ? null : responseTag;
+                if (strongETag case final tag?) await validator.save(tag);
+              }
+            }
+            await raf.writeFrom(chunk);
+            received += chunk.length;
+            sessionBytes += chunk.length;
+            episode.totalBytes = received;
+            episode.progressPercent =
+                totalSize != null && totalSize > 0 ? received / totalSize : 0;
+            _speedTrackers[key]?.update(sessionBytes);
+            _notifyProgress(task, episode);
+          }
+        } on DioException catch (e) {
+          if (!task.cancelToken.isCancelled) {
+            throw await NetworkErrorMapper.mapException(e);
+          }
+        } on IOException {
+          if (!task.cancelToken.isCancelled) rethrow;
+        } finally {
+          await raf?.close();
         }
-      } finally {
-        await raf.close();
+        if (task.cancelToken.isCancelled) break;
+        if (received == 0 || (expectedEnd != null && received != expectedEnd)) {
+          throw const HttpException('视频响应结束时未收到声明的全部字节');
+        }
+        if (totalSize == null || received == totalSize) break;
       }
 
       if (task.isPaused || task.cancelToken.isCancelled) {
         if (task.isPaused) {
           episode.status = DownloadStatus.paused;
         }
-        _notifyProgress(task.recordKey, task.episodeNumber, episode);
+        _notifyProgress(task, episode);
         return;
       }
 
-      await File(tmpPath).rename(filePath);
+      await tmpFile.rename(filePath);
+      // An orphaned validator is ignored when there is no temporary file.
+      try {
+        await validator.clear();
+      } on FileSystemException catch (e) {
+        KazumiLogger().w('DownloadManager: cannot remove direct file validator',
+            error: e);
+      }
 
       episode.status = DownloadStatus.completed;
       episode.localM3u8Path = filePath;
@@ -773,7 +896,7 @@ class DownloadManager implements IDownloadManager {
       episode.progressPercent = 1.0;
       episode.completedAt = DateTime.now();
       episode.totalBytes = await File(filePath).length();
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
 
       KazumiLogger().i(
         'DownloadManager: episode ${task.episodeNumber} completed (direct download). '
@@ -783,15 +906,15 @@ class DownloadManager implements IDownloadManager {
       episode.status = DownloadStatus.failed;
       episode.errorMessage =
           '存储空间不足 (可用: ${fmt.formatBytes(e.availableBytes)})';
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger().w('DownloadManager: insufficient storage space', error: e);
     } on FileSystemException catch (e) {
       episode.status = DownloadStatus.failed;
       episode.errorMessage = _getStorageErrorMessage(e);
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger().e('DownloadManager: file system error', error: e);
     } on NetworkException catch (e) {
-      if (e.type == NetworkExceptionType.cancel) {
+      if (task.cancelToken.isCancelled || e.type == NetworkExceptionType.cancel) {
         if (task.isPaused) {
           episode.status = DownloadStatus.paused;
         }
@@ -799,28 +922,38 @@ class DownloadManager implements IDownloadManager {
         episode.status = DownloadStatus.failed;
         episode.errorMessage = e.message;
       }
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
     } catch (e) {
       episode.status = DownloadStatus.failed;
       episode.errorMessage = e.toString();
-      _notifyProgress(task.recordKey, task.episodeNumber, episode);
+      _notifyProgress(task, episode);
       KazumiLogger()
           .e('DownloadManager: direct file download failed', error: e);
+    } finally {
+      // Stop an unread response body when its headers or bytes were rejected.
+      if (episode.status == DownloadStatus.failed) {
+        task.cancelToken.cancel('direct download failed');
+      }
     }
   }
 
-  void _onTaskComplete(String key) {
-    _activeTasks.remove(key);
-    _speedTrackers.remove(key);
+  void _onTaskComplete(DownloadTask task) {
+    final key = _taskKey(task.recordKey, task.episodeNumber);
+    // A retry may already own this key while the cancelled task is unwinding.
+    if (_activeTasks[key] == null || identical(_activeTasks[key], task)) {
+      _activeTasks.remove(key);
+      _speedTrackers.remove(key);
+    }
     _runningCount--;
     _processQueue();
   }
 
-  void _notifyProgress(
-      String recordKey, int episodeNumber, DownloadEpisode episode) {
-    final key = _taskKey(recordKey, episodeNumber);
+  void _notifyProgress(DownloadTask task, DownloadEpisode episode) {
+    final key = _taskKey(task.recordKey, task.episodeNumber);
+    // Cancelled or superseded tasks no longer own the episode.
+    if (!identical(_activeTasks[key], task)) return;
     final speed = _speedTrackers[key]?.currentSpeed ?? 0.0;
-    onProgress?.call(recordKey, episodeNumber, episode, speed);
+    onProgress?.call(task.recordKey, task.episodeNumber, episode, speed);
   }
 
   Future<String> _fetchM3u8(

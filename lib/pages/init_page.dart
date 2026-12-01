@@ -17,6 +17,7 @@ import 'package:kazumi/pages/plugin_editor/plugin_update_actions.dart';
 import 'package:kazumi/services/download/background_download_service.dart';
 import 'package:kazumi/services/platform/windows_shortcut.dart';
 import 'package:kazumi/services/platform/platform_environment_service.dart';
+import 'package:kazumi/services/platform/app_exit.dart';
 import 'package:kazumi/services/update/startup_update_check.dart';
 import 'package:kazumi/navigation.dart';
 
@@ -76,25 +77,19 @@ class _InitPageState extends State<InitPage> {
     if (!mounted) {
       return;
     }
-    // First launch: no installed rules yet, hand over to the onboarding flow.
-    // OnboardingPage takes care of navigating to the default page and
-    // triggering the auto update check afterwards.
-    if (pluginsController.pluginList.isEmpty) {
+    // Installs that predate the flag already have rules; don't re-onboard them.
+    if (!GStorage.getSetting(SettingsKeys.onboardingCompleted) &&
+        pluginsController.pluginList.isEmpty) {
       context.navigate('/onboarding');
       return;
     }
 
-    if (!mounted) {
-      return;
-    }
     final updateController = myController;
     unawaited(runStartupUpdateCheck(
       isEnabled: () => GStorage.getSetting(SettingsKeys.autoUpdate),
-      checkForUpdate: () async {
-        await updateController.checkUpdate(type: 'auto');
-      },
+      checkForUpdate: () => updateController.checkUpdate(type: 'auto'),
     ));
-    _startDefaultPage();
+    context.navigate(GStorage.getSetting(SettingsKeys.defaultStartupPage));
   }
 
   void _setupBackgroundDownloadNavigation() {
@@ -144,15 +139,6 @@ class _InitPageState extends State<InitPage> {
       );
       return result ?? false;
     };
-  }
-
-  void _startDefaultPage() {
-    final defaultStartupPage =
-        GStorage.getSetting(SettingsKeys.defaultStartupPage);
-    if (!mounted) {
-      return;
-    }
-    context.navigate(defaultStartupPage);
   }
 
   // migrate collect from old version (favorites)
@@ -233,9 +219,7 @@ class _InitPageState extends State<InitPage> {
                   '检测到您当前运行在X11环境下，Kazumi在X11环境下可能出现性能问题或界面异常，建议切换到Wayland以获得更好的体验。您是否希望在X11下继续使用Kazumi？'),
               actions: [
                 TextButton(
-                  onPressed: () {
-                    exit(0);
-                  },
+                  onPressed: AppExit.quit,
                   child: Text(
                     '退出',
                     style:

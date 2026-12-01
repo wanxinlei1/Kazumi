@@ -4,15 +4,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter_mobx/flutter_mobx.dart';
 import 'package:kazumi/bean/card/rule_card.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
+import 'package:kazumi/bean/settings/network_mirror_settings.dart';
 import 'package:kazumi/bean/widget/error_widget.dart';
 import 'package:kazumi/bean/widget/kazumi_menu.dart';
 import 'package:kazumi/bean/widget/empty_state_widget.dart';
 import 'package:kazumi/bean/widget/loading_indicator.dart';
+import 'package:kazumi/bean/widget/refresh_icon_button.dart';
 import 'package:kazumi/bean/widget/state_presentation.dart';
 import 'package:kazumi/modules/plugin/plugin_http_module.dart';
 import 'package:kazumi/pages/plugin_editor/plugin_update_actions.dart';
 import 'package:kazumi/pages/plugin_editor/rule_management_widgets.dart';
 import 'package:kazumi/plugins/plugins_controller.dart';
+import 'package:kazumi/services/network/rules_mirror.dart';
 import 'package:kazumi/services/storage/storage.dart';
 
 enum _CatalogSort { lastUpdate, name }
@@ -100,13 +103,16 @@ class _PluginCatalogViewState extends State<PluginCatalogView> {
     unawaited(_loadPluginCatalog(forceRefresh: true));
   }
 
-  Future<void> _toggleGitProxyAndRefresh() async {
+  Future<void> _selectMirrorAndRefresh() async {
     try {
-      final enabled = GStorage.getSetting(SettingsKeys.enableGitProxy);
-      await GStorage.putSetting(SettingsKeys.enableGitProxy, !enabled);
-      if (mounted) _refresh();
+      final changed = await selectAccelerationMode(context,
+          title: '规则仓库加速',
+          current: RulesMirror.current,
+          modes: RulesMirror.values,
+          setting: SettingsKeys.rulesMirror);
+      if (changed && mounted) _refresh();
     } catch (_) {
-      KazumiDialog.showToast(message: '切换规则镜像失败，请重试');
+      KazumiDialog.showToast(message: '切换规则仓库加速失败，请重试');
     }
   }
 
@@ -165,9 +171,11 @@ class _PluginCatalogViewState extends State<PluginCatalogView> {
     final theme = Theme.of(context);
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       if (!widget._onboarding) ...[
-        const RulePageIntro(
+        RulePageIntro(
           title: '发现更多来源',
-          description: '浏览社区规则，为你的番剧搜索添加更多选择。',
+          description: _controller.ruleRepository.isNotEmpty
+              ? '自定义仓库（${_controller.ruleRepository}）'
+              : '默认仓库（${RulesMirror.current.label}）',
           icon: Icons.travel_explore_rounded,
         ),
         const SizedBox(height: 20),
@@ -214,15 +222,12 @@ class _PluginCatalogViewState extends State<PluginCatalogView> {
           _sortButton(),
           const Spacer(),
         ],
-        IconButton.filledTonal(
+        RefreshIconButton(
+            loading: _loading,
+            onPressed: _refresh,
             tooltip: '刷新规则列表',
-            onPressed: _loading ? null : _refresh,
-            icon: const Icon(Icons.refresh_rounded)),
+            loadingLabel: '正在加载规则列表'),
       ]),
-      if (_loading && total > 0)
-        const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: LinearProgressIndicator()),
       if (_loadFailed && total > 0)
         Padding(
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -238,19 +243,23 @@ class _PluginCatalogViewState extends State<PluginCatalogView> {
           child: Center(child: LoadingIndicator()));
     }
     if (_loadFailed && _controller.pluginHTTPList.isEmpty) {
-      final enabled = GStorage.getSetting(SettingsKeys.enableGitProxy);
+      // Mirrors only apply to the official repository.
+      final customRepository = _controller.ruleRepository.isNotEmpty;
       return GeneralErrorWidget(
         title: '无法访问规则仓库',
-        errMsg: '请检查网络连接，或切换规则仓库镜像后重试。',
+        errMsg: customRepository
+            ? '请检查自定义仓库地址和网络连接后重试。'
+            : '请检查网络连接，或调整加速设置后重试。\n规则仓库加速：${RulesMirror.current.label}',
         icon: Icons.cloud_off_rounded,
         onRetry: _refresh,
         retryText: '重新加载',
         actions: [
-          StateActionButton.tonal(
-            onPressed: _toggleGitProxyAndRefresh,
-            icon: Icons.tune_rounded,
-            text: enabled ? '关闭规则镜像' : '启用规则镜像',
-          ),
+          if (!customRepository)
+            StateActionButton.tonal(
+              onPressed: _selectMirrorAndRefresh,
+              icon: Icons.tune_rounded,
+              text: '切换加速',
+            ),
         ],
       );
     }
